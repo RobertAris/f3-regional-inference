@@ -1,0 +1,257 @@
+% Regional Inference for Fast Feature Field (two-page research report).
+% Build in paper/ with TeX Live: latexmk -pdf -halt-on-error regional-f3.tex
+% Alternatively, run pdflatex -halt-on-error regional-f3.tex twice.
+% This source is self-contained and builds independently of the longer technical report.
+\documentclass[10pt,letterpaper,twocolumn]{article}
+\usepackage[margin=.72in,bottom=.78in,footskip=26bp]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,newtxtext,newtxmath}
+\usepackage{microtype,booktabs,caption,titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{accsupp}
+% Give the NewTX text-style sum the same Unicode value as the display sum.
+\pdfglyphtounicode{summationtext.1}{2211}
+\pdfglyphtounicode{summationtext}{2211}
+\urlstyle{same}
+\hypersetup{
+  pdftitle={Regional Inference for Fast Feature Field},
+  pdfauthor={Robert Jahnke},
+  pdfsubject={Technical report, GRASP Laboratory, University of Pennsylvania,
+              December 2026}
+}
+
+% The full-width abstract and the two columns use the original letter-page grid.
+\setlength{\columnsep}{.24in}
+\setlength{\dbltextfloatsep}{14bp}
+\setlength{\parindent}{10bp}
+\setlength{\parskip}{0pt}
+\raggedbottom
+\hyphenpenalty=650
+\doublehyphendemerits=10000
+\emergencystretch=1em
+\clubpenalty=10000
+\widowpenalty=10000
+\titleformat{\section}{\fontsize{11.8bp}{14bp}\selectfont\bfseries}{\thesection.}{.35em}{}
+\titleformat{\subsection}{\fontsize{10.3bp}{12.5bp}\selectfont\bfseries}{\thesubsection.}{.35em}{}
+\titlespacing*{\section}{0pt}{9bp}{4bp}
+\titlespacing*{\subsection}{0pt}{8bp}{3bp}
+
+% Keep each caption and its table together at the point of discussion.
+\DeclareCaptionFont{tabletype}{\fontsize{9.3bp}{11.2bp}\selectfont}
+\captionsetup[table]{position=above,hypcap=false,font=tabletype,labelfont=bf,
+  labelsep=period,singlelinecheck=false,skip=5bp}
+\newenvironment{results}[2]{%
+  \par\addvspace{8bp}\noindent\begin{minipage}{\linewidth}
+  \captionof{table}{#2}\label{#1}%
+  \fontsize{9.25bp}{11.2bp}\selectfont
+  \renewcommand{\arraystretch}{1.22}%
+  \setlength{\tabcolsep}{2.4bp}%
+}{%
+  \end{minipage}\par\addvspace{9bp}\noindent\ignorespacesafterend
+}
+\newcommand{\regionsize}[1]{\mbox{\(#1\times#1\)}}
+
+\begin{document}
+\twocolumn[{%
+  \centering
+  {\fontsize{18.5bp}{22bp}\selectfont\bfseries Regional Inference for Fast Feature Field\par}
+  \vspace{7bp}
+  {\fontsize{11bp}{14bp}\selectfont Robert Jahnke\par}
+  \vspace{3bp}
+  {\fontsize{10.2bp}{13bp}\selectfont GRASP Laboratory, University of Pennsylvania\par}
+  \vspace{2bp}
+  {\fontsize{9.3bp}{13bp}\selectfont\itshape
+   Supervised by Prof. Pratik Chaudhari\quad\textperiodcentered\quad Technical report, December 2026\par}
+  \vspace{10bp}
+  \begin{minipage}{\dimexpr\textwidth-30bp\relax}
+  \fontsize{9.8bp}{11.9bp}\selectfont
+  \textbf{Abstract.}
+  A tracker may need optical flow only near a few landmarks, yet Fast Feature Field (F3) processes camera events across the whole image.
+  Cropping the input changes F3's normalization and can alter the flow even at the center of the crop.
+  I use a coarse preview with scale-corrected filters to estimate the normalization factors for the last five blocks, then compute features and flow locally at native resolution.
+  For ten \regionsize{32} regions on an Apple M5 Max, I measured mean latency savings of \mbox{7.72--8.84\%} across four camera panels, using the fastest dense method with finite output on each packet as the baseline.
+  In four of 430 regions, all at image corners, the RMS difference from dense flow exceeded 0.50~pixels.
+  \end{minipage}\par
+  \vspace*{10bp}
+}]
+\fontsize{10.1bp}{12.2bp}\selectfont
+
+\section{Why cropping changes the prediction}
+An event camera records where and when brightness changes.
+F3, developed by Das et~al.~\cite{f3}, maps a packet of events to 32 features per pixel and estimates optical flow from them.
+A robot tracking a landmark may need flow only near its last known position.
+I investigated how much of F3 could run locally if a tracker supplied the search regions in advance.
+
+A wide enough border around each region would suffice for the convolutions, but F3 also uses global response normalization (GRN) in all six encoder blocks and all four blocks of its flow head.
+Let \(u_\ell(p,c)\) be the activation at pixel \(p\) in channel \(c\) before GRN in block~\(\ell\).
+With \(C_\ell\) channels, the factor for \(c\) is
+\begin{equation}
+  % Linear form of the same expression for text extraction and copy/paste.
+  \BeginAccSupp{method=pdfstringdef,unicode,ActualText={%
+    g\_\textell(c) = \textbardbl u\_\textell(\textperiodcentered,c)\textbardbl\texttwoinferior{} /
+    (C\_\textell\textminussuperior\textonesuperior{} \textsum\_j
+    \textbardbl u\_\textell(\textperiodcentered,j)\textbardbl\texttwoinferior{} +
+    10\textminussuperior\textsixsuperior).}}%
+  g_\ell(c) =
+  \frac{\lVert u_\ell(\cdot,c)\rVert_2}
+       {C_\ell^{-1}\sum_{j=1}^{C_\ell}\lVert u_\ell(\cdot,j)\rVert_2 + 10^{-6}} .
+  \EndAccSupp{}%
+  \label{eq:grn}
+\end{equation}
+Since each norm in~\eqref{eq:grn} spans the entire image, an event well outside the crop can change the flow at its center.
+
+\section{Regional inference}
+Every region uses the same vector \(g_\ell\), but computing it exactly would still require a dense pass.
+In their work on style transfer, Chen et~al.~\cite{tin} estimated normalization statistics from a thumbnail.
+I adapted this idea to estimate F3's GRN factors from a coarse preview without retraining the model.
+
+In preliminary tests, delaying the switch to the coarse grid improved agreement with dense flow but increased latency.
+I kept the first five encoder blocks at full resolution and sampled every other row and column for the remaining five blocks.
+If sampling retains the same fraction of each channel's energy, the common scale cancels in~\eqref{eq:grn} apart from the \(10^{-6}\) term.
+
+For the first convolution in the preview, I can still apply the original filter at the sampled sites on the full-resolution map.
+The later filters would reach twice as far on the coarse grid, so I project each filter \(w\) onto that grid following Xu et~al.~\cite{sicnn}.
+If \(U\) interpolates a coarse patch \(x\) onto the native grid, then \(\langle U^\top w,x\rangle=\langle w,Ux\rangle\).
+Thus \(U^\top w\) gives the exact response to the interpolated patch, which may differ from the original.
+
+With the five estimated GRN vectors, I return to the output of the fifth encoder block and run F3's original filters on each region.
+Their radii sum to 19 pixels, so I include a border of that width and preserve F3's zero padding at the image edges.
+
+\newpage % Page 1, right column
+\section{Features and optical flow}
+\subsection{Effect of filter scale}
+In an earlier ablation I varied the preview filters while holding the split, stride and regions fixed (Table~\ref{tab:ablation}).
+I used bilinear projection and 32-bit floating point (FP32), measuring the root-mean-square (RMS) difference from dense FP32 flow over both components and five packets per recording.
+
+\begin{results}{tab:ablation}{Mean flow error in pixels. \emph{Native} applies the original filter at sampled sites on the full-resolution map.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrr@{}}
+\toprule
+\textbf{First filter} & \textbf{Later filters} & \textbf{M3ED} & \textbf{Prophesee}\\
+\midrule
+Unchanged & Unchanged & 0.684 & 1.208\\
+Native    & Unchanged & 0.744 & 1.040\\
+Projected & Projected & 0.094 & 0.326\\
+Native    & Projected & 0.053 & 0.089\\
+\bottomrule
+\end{tabular*}
+\end{results}
+Projecting all filters reduced the error on M3ED from 0.684 to 0.094~pixels, whereas sampling the first response on the native grid alone raised it to 0.744.
+With the later filters projected, native sampling helped on both panels.
+
+\subsection{Packet selection and timing}
+I requested ten possibly overlapping \regionsize{32} regions per packet, six fixed per resolution (including opposite corners) and four chosen from sampled events.
+All methods returned 32 features and two flow components per pixel to the host in FP32.
+
+I measured agreement with the released dense FP32 model without using ground-truth labels.
+Pooling all ten regions, I allowed an RMS feature error of 1.5\% of the reference RMS and a flow error of 0.50~pixels RMS across both components of the 100~ms displacement.
+
+On the middle archived packet of each recording, bicubic projection in FP32 met both limits in all 43 cases, compared with 38 for the faster bilinear variant in half precision (FP16).
+I therefore tested the FP32 bicubic method on the earliest archived 20~ms packet from each of the same recordings.
+
+On one Apple M5 Max with the models in memory, I timed event accumulation through synchronized host transfer, excluding loading, rectification and region selection.
+After warm-up, I interleaved five uncached runs per method in random order and took the median for each method and packet.
+
+\newpage % Page 2, left column
+\subsection{Comparison with optimized dense inference}
+To account for the cost of transferring unused pixels, I timed the released model with a full transfer to the host and with the requested regions gathered on the GPU first.
+A third variant paired GPU gathering with the regional method's event accumulation.
+For each variant I ran the encoder and flow head in FP32 and FP16, keeping event accumulation in FP32.
+
+The original protocol compared regional inference with the fastest dense variant that met both tolerances on each packet.
+Since this rule could exclude a faster FP16 result, I repeated the comparison using the fastest dense variant that returned finite values, regardless of error.
+
+I computed the saving \(1-t_{\mathrm{regional}}/t_{\mathrm{dense}}\) from each packet's median times.
+To give each physical setup equal weight on EVIMO2v2, I averaged first within setups and then across them (five for Prophesee, four for Samsung).
+For M3ED and E-MOTION I averaged over recordings.
+The 20,000 paired bootstrap resamples followed the same grouping.
+
+\begin{results}{tab:latency}{Mean paired latency savings for \(n\) packets against the fastest dense variant per packet. The 95\% bootstrap intervals refer to the baseline meeting both tolerances.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrcr@{}}
+\toprule
+\textbf{Panel} & \textbf{\(n\)} & \textbf{Within limits} & \textbf{95\% interval} & \textbf{All finite}\\
+\midrule
+Prophesee & 14 & 13.17\% & [9.48, 16.85]\% & 8.35\%\\
+Samsung   & 16 & 10.29\% & [8.54, 13.60]\% & 8.70\%\\
+M3ED      &  6 &  8.84\% & [7.10, 10.40]\% & 8.84\%\\
+E-MOTION  &  7 &  7.72\% & [6.51, 8.78]\%  & 7.72\%\\
+\bottomrule
+\end{tabular*}
+\end{results}
+The fastest dense variant with finite output used FP16 on every packet but exceeded at least one error limit on five Prophesee and two Samsung packets.
+Even when I included those faster times, regional inference finished sooner on all 43 packets (Table~\ref{tab:latency}).
+On M3ED, for example, mean latency fell from 272.88 to 248.66~ms.
+
+All four panels met the original timing target of at least 5\% mean savings with a positive lower confidence bound.
+The protocol also required every packet to meet both error limits, and one Samsung packet fell short with a flow error of 0.66~pixels RMS.
+
+\subsection{Errors at image corners}
+When I applied the limits to each region separately, the number of passing packets fell from 42 to 40.
+Relative feature error never exceeded 0.215\% in any of the 430 regions.
+The four flow errors above 0.50~pixels all occurred at image corners, two on separate Samsung packets (2.09 and 1.01~pixels) and two on the same E-MOTION packet (0.98 and 0.76~pixels).
+
+To check whether padding at the image edges could explain this pattern, I reran the three packets with the same crops and padding, replacing only the five estimated GRN vectors with exact values from a dense pass.
+The largest flow discrepancy across the 30 regions fell below \mbox{\(5\times10^{-6}\) pixels}.
+This traced the errors to the normalization estimates, although it remains unclear why the corners were especially sensitive.
+
+\newpage % Page 2, right column
+\section{Other workloads}
+\textbf{Features alone.}
+I moved the split from the fifth encoder block to the third.
+On separate development recordings, three full-frame blocks ran faster than five and matched dense features more closely than one.
+
+Each evaluation recording supplied three fixed packets, with a cap of 800,000 events per packet.
+I took the median of three interleaved runs per method and packet, including the time to select four \regionsize{48} regions around peaks in event counts.
+
+\begin{results}{tab:features}{Mean latency and relative RMS feature error for regional FP32 and dense FP16. The reference is dense FP32.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{\textbf{Latency (ms)}} & \multicolumn{2}{c@{}}{\textbf{Feature error (\%)}}\\
+\cmidrule(lr){3-4}\cmidrule(l){5-6}
+\textbf{Panel} & \textbf{Packets} & Regional & Dense & Regional & Dense\\
+\midrule
+MVSEC & 15 &  10.88 &  10.25 & 1.31 & 1.11\\
+DSEC  & 24 &  47.73 &  49.77 & 1.00 & 0.56\\
+M3ED  & 18 & 137.63 & 150.19 & 1.05 & 0.65\\
+\bottomrule
+\end{tabular*}
+\end{results}
+Regional inference reduced mean latency by 4.11\% on DSEC and 8.36\% on M3ED, but dense FP16 was faster on MVSEC and had lower mean error on every panel (Table~\ref{tab:features}).
+
+On one DSEC packet, regional inference was faster than dense FP16 for 16 dispersed \regionsize{32} regions but slower for~64.
+Clustering the 64 regions let me merge overlapping crops, restoring the speed advantage.
+
+\medskip
+\noindent\textbf{Depth and segmentation.}
+Because both heads use global attention, I ran only the final decoder stages locally.
+At FP32, this made depth inference 1.64~ms slower on average than dense inference on MVSEC and 0.80~ms faster on M3ED.
+For segmentation, the optimized dense decoder was faster on all 18 DSEC packets when both decoders ran in FP16.
+
+\section{Discussion}
+With one preview for all ten regions, I could skip most of the full-resolution work in the flow head.
+For features alone, crop placement could decide which method ran faster.
+
+I timed individual packets from previously studied recordings on one device, leaving open how a closed-loop tracker would fare.
+The E-MOTION packet with two corner errors met the flow tolerance at 0.39~pixels RMS.
+For a tracker following a landmark in the upper left corner, the more relevant figure would be 0.98~pixels.
+
+\medskip
+\noindent{\fontsize{9.5bp}{11.4bp}\selectfont\textbf{Repository.} \url{https://github.com/RobertAris/f3-regional-inference}\par}
+
+\begin{thebibliography}{3}
+\fontsize{9.1bp}{10.8bp}\selectfont
+\raggedright
+\setlength{\itemsep}{3bp}\setlength{\parsep}{0pt}
+\bibitem{f3}
+R. Das, K. Daniilidis, and P. Chaudhari.
+Fast Feature Field (F3): A Predictive Representation of Events.
+\href{https://arxiv.org/abs/2509.25146v2}{\emph{arXiv:2509.25146v2}},~2026.
+\bibitem{tin}
+Z. Chen, W. Wang, E. Xie, T. Lu, and P. Luo.
+Towards Ultra-Resolution Neural Style Transfer via Thumbnail Instance Normalization.
+\href{https://arxiv.org/abs/2103.11784}{\emph{AAAI}}, 2022.
+\bibitem{sicnn}
+Y. Xu, T. Xiao, J. Zhang, K. Yang, and Z. Zhang.
+Scale-Invariant Convolutional Neural Networks.
+\href{https://arxiv.org/abs/1411.6369}{\emph{arXiv:1411.6369}}, 2014.
+\end{thebibliography}
+\end{document}
